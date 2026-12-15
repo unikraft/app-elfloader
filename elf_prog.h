@@ -66,6 +66,10 @@ struct elf_prog {
 	uintptr_t lowerl;
 	uintptr_t upperl;
 	size_t align;
+	/* ET_EXEC: segments are mapped at their link addresses and
+	 * vabase stays 0. The image occupies [lowerl, valen).
+	 */
+	bool fixed;
 };
 
 /**

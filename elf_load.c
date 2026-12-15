@@ -68,6 +68,12 @@
 #include "libelf_helper.h"
 #include "elf_prog.h"
 
+/* Kernel image bounds from the platform linker script. Weak, so that
+ * platforms without them simply skip the overlap check below.
+ */
+extern char _base_addr[] __weak;
+extern char _end[] __weak;
+
 static int get_phdr_mmap_prot(GElf_Phdr *phdr)
 {
 	int mmap_prot = 0;
@@ -145,9 +151,25 @@ static int elf_load_parse(struct elf_prog *elf_prog, Elf *elf)
 	 */
 	uk_pr_debug("%s: ELF object type: %"PRIu16"\n",
 		    elf_prog->name, ehdr.e_type);
-	if (unlikely(ehdr.e_type != ET_DYN)) {
+	if (ehdr.e_type == ET_EXEC) {
+#if CONFIG_LIBPOSIX_MMAP
+		/* Non-PIE executable: map segments at their link addresses.
+		 * This requires the range to be free in the address space
+		 * (e.g., kernel image linked above it, see
+		 * CONFIG_KVM_X86_IMAGE_BASE).
+		 */
+		uk_pr_debug("%s: ELF executable is not position-independent, loading at fixed addresses\n",
+			    elf_prog->name);
+		elf_prog->fixed = true;
+#else /* !CONFIG_LIBPOSIX_MMAP */
 		uk_pr_err("%s: ELF executable is not position-independent!\n",
 			  elf_prog->name);
+		ret = -ENOEXEC;
+		goto err_out;
+#endif /* !CONFIG_LIBPOSIX_MMAP */
+	} else if (unlikely(ehdr.e_type != ET_DYN)) {
+		uk_pr_err("%s: ELF object type %"PRIu16" is not executable!\n",
+			  elf_prog->name, ehdr.e_type);
 		ret = -ENOEXEC;
 		goto err_out;
 	}
@@ -231,10 +253,45 @@ static int elf_load_parse(struct elf_prog *elf_prog, Elf *elf)
 	elf_prog->phdr.num = ehdr.e_phnum;
 	elf_prog->phdr.entsize = ehdr.e_phentsize;
 	elf_prog->valen = UK_PAGING_PAGE_ALIGN_UP(elf_prog->upperl);
+
+	/* A non-PIE image is mapped at its link addresses, which must not
+	 * overlap the kernel image. With the default x86 KVM link address
+	 * (1 MiB), typical non-PIE executables (based at 2 MiB or 4 MiB)
+	 * collide with it; see CONFIG_KVM_X86_IMAGE_BASE.
+	 */
+	if (elf_prog->fixed && _base_addr && _end &&
+	    UK_PAGING_PAGE_ALIGN_DOWN(elf_prog->lowerl) < (uintptr_t)_end &&
+	    elf_prog->valen > (uintptr_t)_base_addr) {
+		uk_pr_err("%s: Non-PIE image overlaps the kernel image (0x%"PRIx64" - 0x%"PRIx64")\n",
+			  elf_prog->name, (uint64_t)_base_addr,
+			  (uint64_t)_end);
+		ret = -ENOEXEC;
+		goto err_out;
+	}
 	return 0;
 
 err_out:
 	return ret;
+}
+
+/* Start and length of the virtual memory range covered by the image */
+static inline uintptr_t elf_img_start(const struct elf_prog *elf_prog)
+{
+	if (elf_prog->fixed)
+		return UK_PAGING_PAGE_ALIGN_DOWN(elf_prog->lowerl);
+	return (uintptr_t)elf_prog->vabase;
+}
+
+static inline size_t elf_img_len(const struct elf_prog *elf_prog)
+{
+	if (elf_prog->fixed)
+		return elf_prog->valen - elf_img_start(elf_prog);
+	return elf_prog->valen;
+}
+
+static inline bool elf_img_loaded(const struct elf_prog *elf_prog)
+{
+	return elf_prog->vabase || (elf_prog->fixed && elf_prog->start);
 }
 
 #if CONFIG_LIBPOSIX_MMAP
@@ -242,8 +299,9 @@ static void elf_unload_vaimg(struct elf_prog *elf_prog)
 {
 	int rc;
 
-	if (elf_prog->vabase) {
-		rc = munmap(elf_prog->vabase, elf_prog->valen);
+	if (elf_img_loaded(elf_prog)) {
+		rc = munmap((void *)elf_img_start(elf_prog),
+			    elf_img_len(elf_prog));
 		if (unlikely(rc))
 			uk_pr_err("Failed to munmap %s\n", elf_prog->name);
 
@@ -281,6 +339,12 @@ static int elf_load_imgcpy(struct elf_prog *elf_prog, Elf *elf,
 			   elf_prog->name);
 		ret = -ENOEXEC;
 		goto err_out;
+	}
+
+	if (unlikely(elf_prog->fixed)) {
+		uk_pr_err("%s: Loading non-PIE executables from memory images is not supported\n",
+			  elf_prog->name);
+		return -ENOEXEC;
 	}
 
 	elf_prog->vabase = uk_memalign(elf_prog->a, elf_prog->align,
@@ -418,6 +482,12 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 	UK_ASSERT(!(phdr->p_vaddr & (phdr->p_align - 1)));
 	UK_ASSERT(!(phdr->p_paddr & (phdr->p_align - 1)));
 
+	if (elf_prog->fixed) {
+		/* ET_EXEC: vabase stays 0, entry is already absolute */
+		vastart = 0;
+		goto map_first;
+	}
+
 	mmap_len = elf_prog->valen + elf_prog->align;
 
 	/* Do a first dummy mmap to pre-allocate a large enough contiguous
@@ -451,7 +521,7 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 		    (uint64_t)elf_prog->vabase,
 		    (uint64_t)elf_prog->vabase + elf_prog->valen);
 
-
+map_first:
 	vastart = (uintptr_t)mmap((void *)vastart + phdr->p_vaddr,
 				  phdr->p_filesz,
 				  get_phdr_mmap_prot(phdr),
@@ -497,7 +567,8 @@ static int do_elf_load_fdphdr_not0(struct elf_prog *elf_prog,
 	int rc;
 
 	/* If this is not the first PT_LOAD then vabase/start must be != 0 */
-	UK_ASSERT(elf_prog->vabase && elf_prog->start && phdr);
+	UK_ASSERT((elf_prog->vabase || elf_prog->fixed) &&
+		  elf_prog->start && phdr);
 
 	/* PT_LOAD's paddr may be misaligned, so keep in mind the
 	 * offset from what should have been the aligned paddr to
@@ -559,7 +630,7 @@ static int do_elf_load_fdphdr_not0(struct elf_prog *elf_prog,
 
 static int elf_load_fdphdr(struct elf_prog *elf_prog, GElf_Phdr *phdr, int fd)
 {
-	if (elf_prog->vabase && elf_prog->start)
+	if (elf_prog->start)
 		return do_elf_load_fdphdr_not0(elf_prog, phdr, fd);
 
 	return do_elf_load_fdphdr_0(elf_prog, phdr, fd);
@@ -827,8 +898,8 @@ static void elf_unload_ptunprotect(struct elf_prog *elf_prog)
 		return;
 	}
 
-	vastart = (uintptr_t) elf_prog->vabase;
-	vaend   = vastart + (uintptr_t) elf_prog->valen;
+	vastart = elf_img_start(elf_prog);
+	vaend   = vastart + (uintptr_t) elf_img_len(elf_prog);
 	vastart = UK_PAGING_PAGE_ALIGN_DOWN(vastart);
 	vaend   = UK_PAGING_PAGE_ALIGN_UP(vaend);
 	valen   = vaend - vastart;
