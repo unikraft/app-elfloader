@@ -58,6 +58,7 @@
 #include <uk/essentials.h>
 #include <uk/arch/limits.h>
 #include <uk/errptr.h>
+#include <uk/syscall.h>
 #if CONFIG_LIBUKVMEM
 #include <uk/vmem.h>
 #include <uk/arch/limits.h>
@@ -933,11 +934,17 @@ static struct elf_prog *do_elf_load_vfs(struct uk_alloc *a, const char *path,
 	Elf *elf;
 	int ret;
 
-	fd = open(path, O_RDONLY);
+	/* We may run in syscall context (execve), where errno is not set by
+	 * libc wrappers. Use the raw syscall to get the error code directly,
+	 * so that, e.g., ENOENT is propagated to the caller of execve() (PATH
+	 * lookups such as execvp() depend on it).
+	 */
+	fd = (int)uk_syscall_r_open((long)path, (long)O_RDONLY, 0);
 	if (unlikely(fd < 0)) {
 		uk_pr_err("%s: Failed to execute %s: %s\n",
-			  progname, path, strerror(errno));
-		ret = -errno;
+			  progname, path, strerror(-fd));
+		ret = fd;
+		fd = -1;
 		goto err_out;
 	}
 
