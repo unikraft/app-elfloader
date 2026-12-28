@@ -46,6 +46,7 @@
  * header of this file.
  */
 
+#include <errno.h>
 #include <limits.h>
 #include <string.h>
 #include <uk/assert.h>
@@ -211,16 +212,29 @@ static void infoblk_push(struct ukarch_ctx *ctx, void *buf, __sz len)
 	((char *)ctx->sp)[len] = '\0';
 }
 
-int elf_arg_env_count(int *argc, const char **argv,
+/* Upper bound for the entries of the auxiliary vector */
+#define ELF_AUXV_MAX		32
+
+/* Stack space that does not depend on the arguments: the auxiliary vector with
+ * the data it points to, argc, the terminators of argv and envp, the first
+ * entries of the context, and the alignment in between.
+ */
+#define ELF_STACK_FIXED							\
+	(ELF_AUXV_MAX * sizeof(struct auxv_entry) +			\
+	 sizeof(UK_AUXV_PLATFORM) + 2 * sizeof(uint64_t) +		\
+	 5 * sizeof(uintptr_t) + 4 * UKARCH_SP_ALIGN)
+
+int elf_arg_env_count(const struct elf_prog *prog, const char *argv0,
+		      int *argc, const char **argv,
 		      int *envc, const char **envp,
 		      __sz stack_sz)
 {
 	const char **a;
-	__sz len;
+	__sz len, total;
 
 	*argc = *envc = len = 0;
-	if (!argv && !envp)
-		return 0;
+	if (!argv0 && !(argv && *argv))
+		return -EINVAL;
 
 	/* count argv */
 	if (argv)
@@ -246,15 +260,44 @@ int elf_arg_env_count(int *argc, const char **argv,
 	 * policy as linux (see execve(2)), with the difference that we
 	 * don't apply the MAX_ARG_STRLEN floor of 32 pages.
 	 *
-	 * - Exclude auxv, NULL, alignment bytes from the checked size, as
-	 * these are of fixed size and occupy an insignificant portion of
-	 * the stack.
+	 * - Exclude everything but the strings from this size.
+	 *
+	 * - Independently of that, everything that elf_ctx_init() places on
+	 * the stack has to leave 1/4 of it to the program. ARG_MAX can be
+	 * larger than the stack, and many short strings need more space for
+	 * their terminators and pointers than for their characters.
 	 */
 	UK_ASSERT(IS_ALIGNED(stack_sz, 4));
 	if (unlikely(len > ARG_MAX && len > stack_sz / 4))
 		return -E2BIG;
 
-	return len;
+	total = len + ELF_STACK_FIXED;
+	total += ((__sz)*argc + *envc) * (sizeof(uintptr_t) + 1);
+	total += strlen(prog->path ? prog->path : prog->name) + 1;
+	if (argv0)
+		total += strlen(argv0) + 1 + sizeof(uintptr_t);
+	if (unlikely(total > stack_sz - stack_sz / 4))
+		return -E2BIG;
+
+	return 0;
+}
+
+/* Pushes the NULL-terminated vector of pointers to `count` strings that lie
+ * one after the other on the stack.
+ */
+static void elf_ctx_push_vector(struct ukarch_ctx *ctx, __uptr strings,
+				int count)
+{
+	__uptr *vector;
+	int i;
+
+	ctx->sp -= ((__sz)count + 1) * sizeof(*vector);
+	vector = (__uptr *)ctx->sp;
+	for (i = 0; i < count; i++) {
+		vector[i] = strings;
+		strings += strlen((const char *)strings) + 1;
+	}
+	vector[count] = 0;
 }
 
 void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
@@ -263,8 +306,7 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 		  uint64_t rand[2])
 {
 	int args_count = argc + (argv0 ? 1 : 0);
-	char *infoblk_argvp[args_count];
-	char *infoblk_envp[envc];
+	__uptr infoblk_argv, infoblk_envp;
 	int i, elfvec_len;
 
 	UK_ASSERT(prog);
@@ -339,6 +381,9 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 	};
 	struct auxv_entry auxv_null = { AT_NULL, 0x0 };
 
+	UK_CTASSERT(ARRAY_SIZE(auxv) + ARRAY_SIZE(infoblk_auxv) + 1 <=
+		    ELF_AUXV_MAX);
+
 	for (i = (int)ARRAY_SIZE(infoblk_auxv) - 1; i >= 0; i--) {
 		infoblk_push(ctx, (void *)infoblk_auxv[i].val,
 			     strlen((const char*)infoblk_auxv[i].val));
@@ -348,24 +393,15 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 		infoblk_auxv[i].val = ctx->sp;
 	}
 
-	if (envc)
-		for (i = envc - 1; i >= 0; i--) {
-			infoblk_push(ctx, (void *)environ[i],
-				     strlen(environ[i]));
-			infoblk_envp[i] = (char *)ctx->sp;
-		}
+	for (i = envc - 1; i >= 0; i--)
+		infoblk_push(ctx, (void *)environ[i], strlen(environ[i]));
+	infoblk_envp = ctx->sp;
 
-	if (argc)
-		for (i = argc; i >= 1; i--) {
-			infoblk_push(ctx, (void *)argv[i - 1],
-				     strlen(argv[i - 1]));
-			infoblk_argvp[i] = (char *)ctx->sp;
-		}
-
-	if (argv0) {
+	for (i = argc - 1; i >= 0; i--)
+		infoblk_push(ctx, (void *)argv[i], strlen(argv[i]));
+	if (argv0)
 		infoblk_push(ctx, (void *)argv0, strlen(argv0));
-		infoblk_argvp[0] = (char *)ctx->sp;
-	}
+	infoblk_argv = ctx->sp;
 
 	/* Add a NULL terminator before argv0 as the cherry on top (bottom?)
 	 * and re-align stack to prepare it for what's about to be pushed
@@ -405,28 +441,9 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 	for (i = (int)ARRAY_SIZE(auxv) - 1; i >= 0; --i)
 		ukarch_rctx_stackpush_packed(ctx, auxv[i]);
 
-	/*
-	 * envp
-	 */
-	/* NOTE: As expected, this will push NULL to the stack first */
-	ukarch_rctx_stackpush_packed(ctx, (long)NULL);
-	if (environ) {
-		for (i = envc - 1; i >= 0; --i) {
-			uk_pr_debug("env[%d]=\"%s\"\n", i, infoblk_envp[i]);
-			ukarch_rctx_stackpush_packed(ctx,
-						     (__uptr)infoblk_envp[i]);
-		}
-	}
-
-	/*
-	 * argv + argc
-	 */
-	/* Same as envp, pushing NULL first */
-	ukarch_rctx_stackpush_packed(ctx, (long)NULL);
-	if (args_count)
-		for (i = args_count - 1; i >= 0; i--)
-			ukarch_rctx_stackpush_packed(ctx,
-						     (__uptr)infoblk_argvp[i]);
+	/* envp, argv and argc */
+	elf_ctx_push_vector(ctx, infoblk_envp, envc);
+	elf_ctx_push_vector(ctx, infoblk_argv, args_count);
 	ukarch_rctx_stackpush_packed(ctx, (long)args_count);
 
 	UK_ASSERT(IS_ALIGNED(ctx->sp, UKARCH_SP_ALIGN));

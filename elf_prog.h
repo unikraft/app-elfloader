@@ -167,16 +167,22 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
  * limits. The policy is:
  *
  * The total length of args and env vars can exceed the minimum defined by POSIX
- * (ARG_MAX) as long as it's not larger than 1/4 of the stack size.
+ * (ARG_MAX) as long as it's not larger than 1/4 of the stack size. Everything
+ * that elf_ctx_init() places on the stack, including the pointers to the
+ * strings, must leave 1/4 of the stack to the program.
  *
+ * @param prog      Loaded ELF program
+ * @param argv0     Optional string that elf_ctx_init() prepends to argv
  * @param argc[out] Args count. Updated by the function.
  * @param argv      Args vector
  * @param envc[out] Environmental variables count. Updated by the function.
  * @param envp      Environmental variables vector
  * @param stack_sz  Stack size of the process.
- * @return          Length on success, -E2BIG if arguments exceed limit.
+ * @return          0 on success, -E2BIG if arguments exceed limit, -EINVAL if
+ *                  there is neither argv0 nor an argument.
  */
-int elf_arg_env_count(int *argc, const char **argv,
+int elf_arg_env_count(const struct elf_prog *prog, const char *argv0,
+		      int *argc, const char **argv,
 		      int *envc, const char **envp,
 		      __sz stack_sz);
 
