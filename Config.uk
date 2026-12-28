@@ -116,6 +116,11 @@ config APPELFLOADER_STACK_NBPAGES
 	help
 		<n> * 4K; 2 = 8KB, 16 = 64KB, 256 = 1MB ...
 
+config APPELFLOADER_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
 config APPELFLOADER_DEBUG
        bool "Enable debug messages"
        default n
