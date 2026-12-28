@@ -378,7 +378,7 @@ int main(int argc, const char *argv[])
 #endif /* !CONFIG_LIBUKRANDOM */
 
 	uk_pr_debug("%s: Prepare application thread...\n", progname);
-	ret = elf_arg_env_count(&argc, argv, &envc, environ,
+	ret = elf_arg_env_count(prog, progname, &argc, argv, &envc, environ,
 				PAGES2BYTES(CONFIG_APPELFLOADER_STACK_NBPAGES));
 	if (unlikely(ret < 0)) {
 		uk_pr_err("Args + env size exceeds limit, increase stack size\n");

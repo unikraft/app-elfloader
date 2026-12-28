@@ -64,7 +64,7 @@ static int uk_binfmt_load_elf(struct uk_binfmt_loader_args *args)
 	rand[1] = 0xF00D;
 #endif /* !CONFIG_LIBUKRANDOM */
 
-	rc = elf_arg_env_count(&args->argc, args->argv,
+	rc = elf_arg_env_count(prog, NULL, &args->argc, args->argv,
 			       &args->envc, args->envp,
 			       args->stack_size);
 	if (unlikely(rc < 0)) {
