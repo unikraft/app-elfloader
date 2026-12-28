@@ -349,6 +349,23 @@ err_out:
 
 #if CONFIG_HAVE_VFS
 #if CONFIG_LIBPOSIX_MMAP
+/* Convert a failed mmap() into a negative errno value and point out
+ * the most likely cause if the VM ran out of memory. `len` is the
+ * size of the failed mapping.
+ */
+static int elf_load_mmap_err(struct elf_prog *elf_prog, size_t len)
+{
+	int err = errno ? errno : EIO;
+
+	uk_pr_err("%s: Failed to mmap executable: %s\n", elf_prog->name,
+		  strerror(err));
+	if (err == ENOMEM)
+		uk_pr_err("%s: Not enough memory to load the executable (failed to map %"PRIu64" bytes). Try giving the VM more memory\n",
+			  elf_prog->name, (uint64_t)len);
+
+	return -err;
+}
+
 /* If vastart + phdr.p_filesz (vastart) < vastart + phdr.p_memsz (vaend),
  * 0 out that remainder, either through memset or through anonymous mappings
  */
@@ -356,6 +373,8 @@ static int elf_load_mmap_filesz_memsz_diff(struct elf_prog *elf_prog,
 					   GElf_Phdr *phdr __maybe_unused,
 					   uintptr_t vastart, uintptr_t vaend)
 {
+	size_t len;
+
 	UK_ASSERT(elf_prog && phdr && vastart && vaend);
 
 	/* Only zero if we have write permissions! */
@@ -391,14 +410,15 @@ static int elf_load_mmap_filesz_memsz_diff(struct elf_prog *elf_prog,
 	 * it (.bss is quite large).
 	 */
 	vastart = UK_PAGING_PAGE_ALIGN_UP(vastart);
-	vastart = (uintptr_t)mmap((void *)vastart, vaend - vastart,
+	len = vaend - vastart;
+	vastart = (uintptr_t)mmap((void *)vastart, len,
 				  get_phdr_mmap_prot(phdr),
 				  MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
 				  -1, 0);
 	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
 		uk_pr_err("Failed to mmap the NOBITS part of phdr at "
 			  "offset %lu\n", phdr->p_offset);
-		return (int)vastart;
+		return elf_load_mmap_err(elf_prog, len);
 	}
 
 	return 0;
@@ -429,7 +449,7 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 				  -1, 0);
 	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
 		uk_pr_err("Failed to mmap dummy area\n");
-		return (int)vastart;
+		return elf_load_mmap_err(elf_prog, mmap_len);
 	}
 
 	/* Now unmap dummy area, since we've fetched the base address of the
@@ -459,7 +479,7 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 				  fd, phdr->p_offset);
 	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
 		uk_pr_err("Failed to mmap first phdr\n");
-		return (int)vastart;
+		return elf_load_mmap_err(elf_prog, phdr->p_filesz);
 	}
 	elf_prog->start = vastart;
 
@@ -531,7 +551,8 @@ static int do_elf_load_fdphdr_not0(struct elf_prog *elf_prog,
 		if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
 			uk_pr_err("Failed to mmap the phdr at offset %lu\n",
 				  phdr->p_offset);
-			return (int)vastart;
+			return elf_load_mmap_err(elf_prog, phdr->p_filesz +
+						 delta_p_offset);
 		}
 
 		vastart += phdr->p_filesz + delta_p_offset;
@@ -992,8 +1013,8 @@ static struct elf_prog *do_elf_load_vfs(struct uk_alloc *a, const char *path,
 
 	ret = elf_load_fd(elf_prog, elf, fd);
 	if (unlikely(ret < 0)) {
-		uk_pr_err("%s: Failed to copy the executable: %d\n",
-			  progname, ret);
+		uk_pr_err("%s: Failed to copy the executable: %s (%d)\n",
+			  progname, strerror(-ret), ret);
 		goto err_free_elf_prog;
 	}
 
