@@ -282,14 +282,31 @@ int elf_arg_env_count(const struct elf_prog *prog, const char *argv0,
 	return 0;
 }
 
+/* Pushes the NULL-terminated vector of pointers to `count` strings that lie
+ * one after the other on the stack.
+ */
+static void elf_ctx_push_vector(struct ukarch_ctx *ctx, __uptr strings,
+				int count)
+{
+	__uptr *vector;
+	int i;
+
+	ctx->sp -= ((__sz)count + 1) * sizeof(*vector);
+	vector = (__uptr *)ctx->sp;
+	for (i = 0; i < count; i++) {
+		vector[i] = strings;
+		strings += strlen((const char *)strings) + 1;
+	}
+	vector[count] = 0;
+}
+
 void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 		  const char *argv0, int argc, const char *argv[],
 		  int envc, const char *environ[],
 		  uint64_t rand[2])
 {
 	int args_count = argc + (argv0 ? 1 : 0);
-	char *infoblk_argvp[args_count];
-	char *infoblk_envp[envc];
+	__uptr infoblk_argv, infoblk_envp;
 	int i, elfvec_len;
 
 	UK_ASSERT(prog);
@@ -376,24 +393,15 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 		infoblk_auxv[i].val = ctx->sp;
 	}
 
-	if (envc)
-		for (i = envc - 1; i >= 0; i--) {
-			infoblk_push(ctx, (void *)environ[i],
-				     strlen(environ[i]));
-			infoblk_envp[i] = (char *)ctx->sp;
-		}
+	for (i = envc - 1; i >= 0; i--)
+		infoblk_push(ctx, (void *)environ[i], strlen(environ[i]));
+	infoblk_envp = ctx->sp;
 
-	if (argc)
-		for (i = argc; i >= 1; i--) {
-			infoblk_push(ctx, (void *)argv[i - 1],
-				     strlen(argv[i - 1]));
-			infoblk_argvp[i] = (char *)ctx->sp;
-		}
-
-	if (argv0) {
+	for (i = argc - 1; i >= 0; i--)
+		infoblk_push(ctx, (void *)argv[i], strlen(argv[i]));
+	if (argv0)
 		infoblk_push(ctx, (void *)argv0, strlen(argv0));
-		infoblk_argvp[0] = (char *)ctx->sp;
-	}
+	infoblk_argv = ctx->sp;
 
 	/* Add a NULL terminator before argv0 as the cherry on top (bottom?)
 	 * and re-align stack to prepare it for what's about to be pushed
@@ -433,28 +441,9 @@ void elf_ctx_init(struct ukarch_ctx *ctx, struct elf_prog *prog,
 	for (i = (int)ARRAY_SIZE(auxv) - 1; i >= 0; --i)
 		ukarch_rctx_stackpush_packed(ctx, auxv[i]);
 
-	/*
-	 * envp
-	 */
-	/* NOTE: As expected, this will push NULL to the stack first */
-	ukarch_rctx_stackpush_packed(ctx, (long)NULL);
-	if (environ) {
-		for (i = envc - 1; i >= 0; --i) {
-			uk_pr_debug("env[%d]=\"%s\"\n", i, infoblk_envp[i]);
-			ukarch_rctx_stackpush_packed(ctx,
-						     (__uptr)infoblk_envp[i]);
-		}
-	}
-
-	/*
-	 * argv + argc
-	 */
-	/* Same as envp, pushing NULL first */
-	ukarch_rctx_stackpush_packed(ctx, (long)NULL);
-	if (args_count)
-		for (i = args_count - 1; i >= 0; i--)
-			ukarch_rctx_stackpush_packed(ctx,
-						     (__uptr)infoblk_argvp[i]);
+	/* envp, argv and argc */
+	elf_ctx_push_vector(ctx, infoblk_envp, envc);
+	elf_ctx_push_vector(ctx, infoblk_argv, args_count);
 	ukarch_rctx_stackpush_packed(ctx, (long)args_count);
 
 	UK_ASSERT(IS_ALIGNED(ctx->sp, UKARCH_SP_ALIGN));
