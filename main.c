@@ -276,6 +276,12 @@ int main(int argc, const char *argv[])
 	}
 #endif /* CONFIG_APPELFLOADER_VFSEXEC_ENVPATH */
 
+#if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+	/* execve() creates the stack with this size, getrlimit() reports it */
+	uk_posix_process_set_stack_size(CONFIG_APPELFLOADER_STACK_NBPAGES *
+					__PAGE_SIZE);
+#endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
+
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE && CONFIG_APPELFLOADER_VFSEXEC
 	ret = execve(realpath ? realpath : path,
 		     (char * const *)argv, (char * const *)environ);
